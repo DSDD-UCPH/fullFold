@@ -56,6 +56,8 @@ def _add_sched(p: argparse.ArgumentParser, *, colabfold: bool) -> None:
     p.add_argument('--jax-compilation-cache-dir', '--jax_compilation_cache_dir',
                    type=Path, default=None)
     p.add_argument('--xla-mem-fraction', type=float, default=None)
+    p.add_argument('--xla-mem-fraction-gpu', action='append', default=[], metavar='ID=FRACTION',
+                   help='Memory fraction of one GPU (physical id), overriding --xla-mem-fraction; repeatable')
     p.add_argument('--save-embeddings', '--save_embeddings',
                    action=AbslBool, default=False)
     p.add_argument('--save-distogram', '--save_distogram',
@@ -63,6 +65,18 @@ def _add_sched(p: argparse.ArgumentParser, *, colabfold: bool) -> None:
     p.add_argument('--compress-large-output-files', '--compress_large_output_files',
                    action=AbslBool, default=False)
     p.add_argument('--num-recycles', '--num_recycles', type=int, default=10)
+    p.add_argument('--cycle-critic', '--cycle_critic', action=AbslBool, default=False,
+                   help='Stop recycling early once the distogram stops changing '
+                        '(analytic CycleCritic-style gate, arXiv 2610.40665).')
+    p.add_argument('--cc-tol', '--cc_tol', type=float, default=0.01,
+                   help='Cycle critic: stop when mean |change in expected distance| '
+                        '(A) between passes is below this, all pairs and interface. '
+                        'Default 0.01 saves ~1/3 of trunk passes on rigid targets; flexible/multi-domain '
+                        'targets usually never trigger it (see CHANGELOG).')
+    p.add_argument('--cc-fixed-passes', '--cc_fixed_passes', type=int, default=0,
+                   help='Cycle critic research control: run exactly N trunk passes (needs --cycle-critic).')
+    p.add_argument('--cc-min-passes', '--cc_min_passes', type=int, default=3,
+                   help='Cycle critic: minimum trunk passes before stopping (>=2).')
     p.add_argument('--num-diffusion-samples', '--num_diffusion_samples',
                    type=int, default=5)
     p.add_argument('--flash-attention', '--flash_attention_implementation',
@@ -75,6 +89,7 @@ def _cfg(ns: argparse.Namespace) -> Config:
     g = kw.get('gpus', ())
     if isinstance(g, str):
         kw['gpus'] = tuple(x for x in g.split(',') if x)
+    kw['xla_mem_fraction_gpu'] = tuple(kw.get('xla_mem_fraction_gpu') or ())
     if kw.get('input_dir') is None:
         kw['input_dir'] = Path('.')
     return config_from_dict(kw)
@@ -87,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='fullFold')
     sub = parser.add_subparsers(dest='cmd', required=True)
 
-    for name in ('scan', 'plan', 'run'):
+    for name in ('scan', 'plan', 'run', 'serve'):
         p = sub.add_parser(name)
         _add_io(p)
         _add_sched(p, colabfold=colabfold)
@@ -170,6 +185,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == 'run':
         from fullFold.engine import cmd_run
         return cmd_run(cfg)
+    if args.cmd == 'serve':
+        from fullFold.engine import cmd_serve
+        return cmd_serve(cfg)
     if args.cmd == 'template':
         from fullFold.templates import cmd_template
         return cmd_template(cfg)

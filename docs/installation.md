@@ -21,7 +21,7 @@ pip show fullfold
 python -c "import fullFold; print(fullFold.__version__)"
 
 # pin a specific release (e.g. to reproduce a run)
-pip install fullfold==0.1.3
+pip install fullfold==0.1.4
 
 # bleeding edge (the main branch on GitHub)
 pip install --upgrade git+https://github.com/DSDD-UCPH/fullFold.git
@@ -110,14 +110,14 @@ fullfold --help
 Two uv-specific gotchas:
 
 - `uv pip install fullfold` is not recorded in the lockfile. A later plain `uv sync` removes packages it does not know about, including fullFold. Use `uv sync --inexact` from then on, or just re-run `uv pip install fullfold`.
-- `uv sync` installs AlphaFold 3 in editable mode, so `run_alphafold.py` stays next to the package. That is what af3-faster needs.
+- `uv sync` installs AlphaFold 3 in editable mode, so `run_alphafold.py` stays next to the package.
 
 ## C. Docker / Singularity
 
 Follow DeepMind's [installation guide](https://github.com/google-deepmind/alphafold3/blob/main/docs/installation.md) for Docker, the NVIDIA container toolkit and (if needed) Singularity. The only change is **one extra line at the very end of `docker/Dockerfile`**, after the `build_data` step:
 
 ```dockerfile
-ARG FULLFOLD_VERSION=0.1.3
+ARG FULLFOLD_VERSION=0.1.4
 RUN uv pip install --python /alphafold3_venv/bin/python "fullfold==${FULLFOLD_VERSION}"
 ```
 
@@ -172,4 +172,4 @@ and pass that directory with `--model-dir /path/to/models`.
 
 ## Optional: af3-faster
 
-[af3-faster](https://github.com/DSDD-UCPH/af3-faster) adds faster kernels from Anthropic (see af3-faster README) on top of an existing AlphaFold 3 install. If it is installed, fullFold switches to `--mode fast` automatically. It is not published on PyPI; follow the install section in its README after finishing the steps above. It expects the AlphaFold 3 checkout to be editable (route A and B do this by default).
+[af3-faster](https://github.com/DSDD-UCPH/af3-faster) adds faster kernels from Anthropic (see af3-faster README) on top of an existing AlphaFold 3 install. If it is installed, fullFold switches to `--mode fast` automatically. Install it into the same environment with `pip install af3-faster`; `af3-faster doctor` says whether it is ready.

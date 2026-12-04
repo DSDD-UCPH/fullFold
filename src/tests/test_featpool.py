@@ -124,3 +124,51 @@ def test_cli_flags_reach_the_config(monkeypatch, tmp_path):
     cli_main(['plan', '--input-dir', str(tmp_path), '--output-dir', str(tmp_path / 'o'), '--feat-workers', '5',
               '--no-fast-featurisation'])
     assert seen['cfg'].feat_workers == 5 and seen['cfg'].fast_featurisation is False
+
+
+def test_pool_can_be_extended_with_later_batches(monkeypatch):
+    a, b = _job('a', 2), _job('b', 2)
+    pool, calls = _pool(monkeypatch, [], verify=0)
+    pool.extend([(a, 128)])
+    assert [int(pool.featurise(a, s, 128)['x'][0]) for s in (1, 2)] == [1, 2]
+    pool.extend([(b, 128)])                          # next batch, same pool and children
+    assert [int(pool.featurise(b, s, 128)['x'][0]) for s in (1, 2)] == [1, 2]
+    assert calls['stock'] == [] and pool.stats['items'] == 4
+    pool.close()
+
+
+def test_pool_children_exit_when_the_parent_is_killed(tmp_path):
+    """A SIGKILLed GPU worker (OOM killer) must not leave spawned feature processes behind holding GBs of RAM."""
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    prog = (
+        "import os, sys, multiprocessing as mp\n"
+        "from concurrent.futures import ProcessPoolExecutor\n"
+        "from fullFold import featpool\n"
+        "def pid():\n    return os.getpid()\n"
+        "if __name__ == '__main__':\n"
+        "    ex = ProcessPoolExecutor(max_workers=2, mp_context=mp.get_context('spawn'), initializer=featpool._child_init,\n"
+        "                             initargs=(False, 1, os.getpid()))\n"
+        "    pids = {f.result() for f in [ex.submit(featpool._child_feat_pid) for _ in range(8)]}\n"
+        "    print(' '.join(map(str, pids)), flush=True)\n"
+        "    time.sleep(600)\n"
+    ).replace("import os, sys, multiprocessing", "import os, sys, time, multiprocessing")
+    script = tmp_path / 'parent.py'
+    script.write_text(prog)
+    p = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True)
+    try:
+        kids = [int(x) for x in p.stdout.readline().split()]
+        assert kids and all(os.path.exists(f'/proc/{k}') for k in kids)
+        p.send_signal(signal.SIGKILL)
+        p.wait()
+        deadline = time.time() + 20
+        while time.time() < deadline and any(os.path.exists(f'/proc/{k}') for k in kids):
+            time.sleep(0.5)
+        left = [k for k in kids if os.path.exists(f'/proc/{k}')]
+        assert not left, f'orphaned pool workers survived: {left}'
+    finally:
+        if p.poll() is None:
+            p.kill()

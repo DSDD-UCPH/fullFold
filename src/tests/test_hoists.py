@@ -209,6 +209,9 @@ def test_memory_fraction_reserves_640mib(tmp_path: Path):
     over = worker_environ(
         Config(cache_dir=tmp_path, xla_mem_fraction=0.5), '0', memory_bytes=8 * gib)
     assert over['XLA_CLIENT_MEM_FRACTION'] == '0.5'
+    per_gpu = Config(cache_dir=tmp_path, xla_mem_fraction=0.9, xla_mem_fraction_gpu=('0=0.5',))
+    assert worker_environ(per_gpu, '0', memory_bytes=8 * gib)['XLA_CLIENT_MEM_FRACTION'] == '0.5'
+    assert worker_environ(per_gpu, '1', memory_bytes=8 * gib)['XLA_CLIENT_MEM_FRACTION'] == '0.9'
     unknown = worker_environ(Config(cache_dir=tmp_path), '0')
     assert unknown['XLA_CLIENT_MEM_FRACTION'] == str(FALLBACK_MEM_FRACTION)
 

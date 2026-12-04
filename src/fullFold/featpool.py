@@ -32,7 +32,20 @@ from pathlib import Path
 VERIFY = 2
 
 
-def _child_init(fast_feat: bool, conf_threads: int) -> None:
+def _watch_parent(parent_pid: int, period: float = 2.0) -> None:
+    """Exit when the parent is gone. Pool workers block on a queue whose pipes their siblings keep open, so after a SIGKILL of the
+    GPU worker (OOM killer, scancel) they would otherwise live on, holding GBs of RAM, as orphans of init."""
+    def loop() -> None:
+        while True:
+            time.sleep(period)
+            if os.getppid() != parent_pid:
+                os._exit(0)
+    threading.Thread(target=loop, name='fullfold-parent-watch', daemon=True).start()
+
+
+def _child_init(fast_feat: bool, conf_threads: int, parent_pid: int | None = None) -> None:
+    if parent_pid:
+        _watch_parent(parent_pid)
     os.environ['CUDA_VISIBLE_DEVICES'] = ''
     os.environ['JAX_PLATFORMS'] = 'cpu'
     for v in ('OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS'):
@@ -52,6 +65,11 @@ def _child_feat(job, seed: int, shape: int, cfg):
     fold, ccd = _load_fold(job)
     batch = featurise_one(fold, seed, [shape], ccd=ccd, cfg=cfg)
     return batch, time.time() - t0, os.getpid()
+
+
+def _child_feat_pid() -> int:
+    """Used by the tests to see which worker processes a pool started."""
+    return os.getpid()
 
 
 def batches_equal(a, b) -> bool:
@@ -90,6 +108,15 @@ class FeaturePool:
         self.pool = None
         self.stats = dict(items=0, wait_s=0.0, child_s=0.0, fallbacks=0, verified=0)
 
+    def extend(self, chunks) -> None:
+        """Append more (job, shape) chunks to the plan; lets one pool serve a sequence of batches."""
+        with self.lock:
+            for job, shape in chunks:
+                for seed in job.seeds:
+                    self.pos[(job.job_id, int(seed))] = len(self.plan)
+                    self.plan.append((job, int(seed), int(shape)))
+            self.margin = max(self.margin, self.ahead + max((len(job.seeds) for job, _ in chunks), default=1) + 4)
+
     # -- bookkeeping ----------------------------------------------------------------------------------------------------
     def _log(self, **kw) -> None:
         if self.log_path is None:
@@ -107,7 +134,7 @@ class FeaturePool:
             threads = max(1, min(8, (os.cpu_count() or 2) // (self.n + 1)))
             self.pool = ProcessPoolExecutor(
                 max_workers=self.n, mp_context=mp.get_context('spawn'), initializer=_child_init,
-                initargs=(bool(getattr(self.cfg, 'fast_featurisation', True)), threads))
+                initargs=(bool(getattr(self.cfg, 'fast_featurisation', True)), threads, os.getpid()))
         return self.pool
 
     def _window(self, i: int) -> int:

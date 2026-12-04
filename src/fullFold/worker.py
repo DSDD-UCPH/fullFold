@@ -511,6 +511,11 @@ def _bind_runner(cfg: Config):
     )
     install_fast_mode(cfg)
     install_hoists(cfg)
+    if cfg.cycle_critic:
+        from fullFold import cyclecritic
+        cyclecritic.install(cfg.cc_tol, cfg.cc_min_passes, cfg.cc_fixed_passes)
+        print(f'fullFold: cycle critic on (tol={cfg.cc_tol} A, '
+              f'min_passes={cfg.cc_min_passes})', flush=True)
     import jax
     cache = os.environ.get('AF3SCHED_JAX_CACHE') or str(jax_cache_dir(
         cfg, physical_id=os.environ.get('CUDA_VISIBLE_DEVICES', '0')))
@@ -621,6 +626,8 @@ def worker_main(argv: list[str] | None = None) -> int:
     p.add_argument('--num-diffusion-samples', type=int, default=5)
     p.add_argument('--download-weights', action='store_true')
     p.add_argument('--weights-precision', default='int8')
+    p.add_argument('--serve-dir', type=Path, default=None,
+                   help='stay alive and take one manifest per batch from this directory')
     args = p.parse_args(argv)
     # AF3 imports absl. First logging.info() parses sys.argv; --probe/--gpu
     # are unknown to absl and would abort the process with exit 1.
@@ -655,48 +662,108 @@ def worker_main(argv: list[str] | None = None) -> int:
     log_path = log_dir / f'gpu{args.slot}.jsonl'
     with gpu_stdio(log_dir / f'gpu{args.slot}.log'):
         infer, extract = _bind_runner(cfg)
-        chunks = []
-        for g in manifest['groups']:
-            shape = int(g['shape'])
-            for spec in g['jobs']:
-                job = Job(
-                    path=Path(spec['path']), name=spec['name'],
-                    sha256=spec['sha256'], tokens=int(spec['tokens']),
-                    bucket=int(spec.get('bucket', shape)),
-                    seeds=tuple(spec['seeds']), exact=True)
-                chunks.append((job, shape))
-
-        def setup(job):
-            # Redirect only this short write. Do not wrap featurise/infer: a
-            # process-wide stdout lock would serialise them and kill overlap.
-            af3log = job.state_dir(cfg) / 'af3.log'
-            af3log.parent.mkdir(parents=True, exist_ok=True)
-            with af3log.open('a') as lf:
-                with contextlib.redirect_stdout(lf), contextlib.redirect_stderr(lf):
-                    _write_input_json(job, cfg)
-
         if cfg.fast_featurisation:
             from fullFold import featfast
             done = featfast.install(
                 conf_threads=max(1, min(8, (os.cpu_count() or 2) // (max(cfg.feat_workers, 0) + 1))))
             print(f'fullFold: fast featurisation: {", ".join(done) or "none"}', flush=True)
-        pool = None
-        if cfg.feat_workers > 0 and max(int(cfg.prefetch), 0) > 0 and chunks:
-            from fullFold.featpool import FeaturePool
-            pool = FeaturePool(
-                chunks, cfg, workers=cfg.feat_workers, log_path=log_dir / 'featpool.jsonl',
-                stock_featurise=lambda job, seed, shape: _default_feat(job, seed, shape, cfg=cfg))
-            print(f'fullFold: {cfg.feat_workers} featurisation workers, look-ahead {pool.ahead} items', flush=True)
-        try:
-            with log_path.open('a') as fp:
-                run_jobs(chunks, cfg, infer_fn=infer, extract_fn=extract,
-                         featurise_fn=pool.featurise if pool else None,
-                         log_fp=fp, setup_fn=setup)
-        finally:
-            if pool is not None:
-                print(f'fullFold: {pool.summary()}', flush=True)
-                pool.close()
+        if args.serve_dir is None:
+            _run_manifest(manifest, cfg, infer, extract, log_dir, log_path)
+        else:
+            _serve(args.serve_dir, args.slot, cfg, infer, extract, log_dir, log_path)
     return 0
+
+
+def _manifest_chunks(manifest: dict) -> list:
+    chunks = []
+    for g in manifest['groups']:
+        shape = int(g['shape'])
+        for spec in g['jobs']:
+            job = Job(
+                path=Path(spec['path']), name=spec['name'],
+                sha256=spec['sha256'], tokens=int(spec['tokens']),
+                bucket=int(spec.get('bucket', shape)),
+                seeds=tuple(spec['seeds']), exact=True)
+            chunks.append((job, shape))
+    return chunks
+
+
+def _new_pool(chunks, cfg: Config, log_dir: Path):
+    from fullFold.featpool import FeaturePool
+    pool = FeaturePool(
+        chunks, cfg, workers=cfg.feat_workers, log_path=log_dir / 'featpool.jsonl',
+        stock_featurise=lambda job, seed, shape: _default_feat(job, seed, shape, cfg=cfg))
+    print(f'fullFold: {cfg.feat_workers} featurisation workers, look-ahead {pool.ahead} items', flush=True)
+    return pool
+
+
+def _run_manifest(manifest: dict, cfg: Config, infer, extract, log_dir: Path, log_path: Path, pool=None):
+    """Run the jobs of one manifest. ``pool`` is a feature pool that outlives the call (serve mode)."""
+    chunks = _manifest_chunks(manifest)
+
+    def setup(job):
+        # Redirect only this short write. Do not wrap featurise/infer: a
+        # process-wide stdout lock would serialise them and kill overlap.
+        af3log = job.state_dir(cfg) / 'af3.log'
+        af3log.parent.mkdir(parents=True, exist_ok=True)
+        with af3log.open('a') as lf:
+            with contextlib.redirect_stdout(lf), contextlib.redirect_stderr(lf):
+                _write_input_json(job, cfg)
+
+    own_pool = pool is None
+    if pool is not None:
+        pool.extend(chunks)
+    elif cfg.feat_workers > 0 and max(int(cfg.prefetch), 0) > 0 and chunks:
+        pool = _new_pool(chunks, cfg, log_dir)
+    try:
+        with log_path.open('a') as fp:
+            run_jobs(chunks, cfg, infer_fn=infer, extract_fn=extract,
+                     featurise_fn=pool.featurise if pool else None,
+                     log_fp=fp, setup_fn=setup)
+    finally:
+        if own_pool and pool is not None:
+            print(f'fullFold: {pool.summary()}', flush=True)
+            pool.close()
+
+
+def _serve(serve_dir: Path, slot: int, cfg: Config, infer, extract, log_dir: Path, log_path: Path) -> None:
+    """Stay alive between batches: model, compiled shapes and feature pool are kept.
+
+    The parent drops one manifest per batch into ``inbox-gpu<slot>/<id>.json`` and waits for
+    ``ack-gpu<slot>/<id>.json``; ``STOP`` in ``serve_dir`` ends the loop.
+    """
+    from fullFold.config import write_atomic
+    inbox, ack = serve_dir / f'inbox-gpu{slot}', serve_dir / f'ack-gpu{slot}'
+    inbox.mkdir(parents=True, exist_ok=True)
+    ack.mkdir(parents=True, exist_ok=True)
+    pool = None
+    if cfg.feat_workers > 0 and max(int(cfg.prefetch), 0) > 0:
+        pool = _new_pool([], cfg, log_dir)
+    write_atomic(serve_dir / f'ready-gpu{slot}', str(os.getpid()))
+    print(f'fullFold: serving on GPU slot {slot} (pid {os.getpid()})', flush=True)
+    try:
+        while not (serve_dir / 'STOP').exists():
+            pending = sorted(inbox.glob('*.json'))
+            if not pending:
+                time.sleep(0.2)
+                continue
+            for path in pending:
+                request_id = path.stem
+                manifest = json.loads(path.read_text())
+                path.unlink()
+                d = dict(manifest['config'])
+                d.update(output_dir=str(cfg.output_dir), model_dir=str(cfg.model_dir), prefetch=cfg.prefetch)
+                error, t0 = None, time.time()
+                try:
+                    _run_manifest(manifest, config_from_dict(d), infer, extract, log_dir, log_path, pool=pool)
+                except Exception as e:  # a failed batch must not take the resident model down
+                    error = f'{type(e).__name__}: {e}'
+                    print(f'fullFold: batch {request_id} failed: {error}', flush=True)
+                write_atomic(ack / f'{request_id}.json', json.dumps({'error': error, 'seconds': time.time() - t0}))
+    finally:
+        if pool is not None:
+            print(f'fullFold: {pool.summary()}', flush=True)
+            pool.close()
 
 
 if __name__ == '__main__':

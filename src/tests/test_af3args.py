@@ -183,3 +183,21 @@ def test_no_hoist_logits_is_not_recorded_as_active(monkeypatch, tmp_path: Path):
     _, off = _run(monkeypatch, [*base, '--no-hoist-logits'])
     assert 'hoist_logits' in on['cfg'].hoists
     assert 'hoist_logits' not in off['cfg'].hoists and 'cond_share' in off['cfg'].hoists
+
+
+def test_colabfold_detection_checks_every_package_location(tmp_path, monkeypatch):
+    """Editable scikit-build installs list the build dir (extensions only) first and the source tree second."""
+    import importlib.util
+    import types
+    build, src = tmp_path / 'build' / 'alphafold3', tmp_path / 'src' / 'alphafold3'
+    (build / 'cpp').mkdir(parents=True)
+    (src / 'constants').mkdir(parents=True)
+    (src / 'model').mkdir(parents=True)
+    (src / 'constants' / 'decoded_ccd.py').write_text('')
+    (src / 'model' / 'model_registry.py').write_text('')
+    spec = types.SimpleNamespace(submodule_search_locations=[str(build), str(src)])
+    monkeypatch.setattr(importlib.util, 'find_spec', lambda name: spec)
+    from fullFold import af3args
+    assert af3args.colabfold_installed() is True
+    spec.submodule_search_locations = [str(build)]
+    assert af3args.colabfold_installed() is False

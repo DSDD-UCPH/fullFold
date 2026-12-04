@@ -261,6 +261,18 @@ def to_scheduler_gpu(bench: Bench) -> tuple[int, int]:
     return compile_us, infer_us_1024
 
 
+def _probe_timings(stdout: str) -> list:
+    """The probe prints its timings as a JSON list; af3-faster may print report lines after it."""
+    for line in reversed(stdout.strip().splitlines()):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, list) and value and all(isinstance(x, (int, float)) for x in value):
+            return value
+    raise RuntimeError(f'probe printed no timing list; stdout tail: {stdout.strip()[-500:]!r}')
+
+
 def measure(gpu: Gpu, cfg: Config) -> Bench:
     """Spawn a per-GPU probe subprocess so the parent never initialises JAX."""
     env = worker_environ(
@@ -286,7 +298,7 @@ def measure(gpu: Gpu, cfg: Config) -> Bench:
         raise RuntimeError(
             f'probe on GPU {gpu.physical_id} exited {r.returncode}:\n{detail}'
         )
-    t = json.loads(r.stdout.strip().splitlines()[-1])
+    t = _probe_timings(r.stdout)
     s, r_ms, cont = summarise_timings(t)
     jax, af3 = runtime_versions()
     b = Bench(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -629,3 +630,174 @@ def cmd_run(cfg: Config) -> int:
         run_cfg, prep.gpus, jobs=prep.jobs, groups=prep.groups, offsets=offsets)
     summarise_run(cfg, prep.meta, wall, offsets)
     return rc
+
+
+# -- serve: keep the GPU workers (model, compiled shapes, feature pool) alive between batches ---------------------------
+SERVE_POLL_S = 0.2
+
+
+def _client_alive(serve: Path) -> bool:
+    """False when ``client.pid`` names a process that no longer exists (a killed client must not leave GPUs held)."""
+    try:
+        pid = int((serve / 'client.pid').read_text())
+    except (OSError, ValueError):
+        return True            # no client registered: run until STOP
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _serve_dir(cfg: Config) -> Path:
+    return cfg.output_dir / '_af3sched' / 'serve'
+
+
+def _serve_batch(
+    cfg: Config, request: dict, benches, gpus: list[Gpu], procs: list[subprocess.Popen],
+) -> dict:
+    """Plan one request (``input_dir`` with the job JSONs), hand the manifests to the resident workers, wait for them."""
+    import contextlib
+    import io
+
+    serve = _serve_dir(cfg)
+    rid = str(request['id'])
+    out = io.StringIO()
+    t0 = time.time()
+    batch_cfg = dataclasses.replace(
+        cfg, input_dir=Path(request['input_dir']),
+        retry_failed=bool(request.get('retry_failed', cfg.retry_failed)))
+    response: dict = {'id': rid, 'rc': 0, 'errors': []}
+    try:
+        with contextlib.redirect_stdout(out):
+            jobs, rejected = scan(batch_cfg)
+            write_ledger(batch_cfg, jobs, rejected)
+            report_scan(batch_cfg, jobs, rejected, limit=10)
+            if not jobs:
+                print('nothing to run: no pending jobs')
+                response['rc'] = 1 if rejected else 0
+                response['planned_jobs'] = 0
+            else:
+                groups, meta = make_plan(batch_cfg, jobs, benches)
+                write_manifests(batch_cfg, jobs, gpus, groups, meta)
+                report(groups, meta, gpus, jobs)
+                response['planned_jobs'] = len(jobs)
+                response['estimated_s'] = (meta.get('makespan_us') or 0) / 1e6
+                root = cfg.output_dir / '_af3sched'
+                for gpu in gpus:
+                    text = (root / f'manifest-gpu{gpu.slot}.json').read_text()
+                    write_atomic(serve / f'inbox-gpu{gpu.slot}' / f'{rid}.json', text)
+                waiting = {gpu.slot for gpu in gpus}
+                while waiting:
+                    for gpu in list(gpus):
+                        path = serve / f'ack-gpu{gpu.slot}' / f'{rid}.json'
+                        if gpu.slot in waiting and path.is_file():
+                            info = json.loads(path.read_text())
+                            path.unlink()
+                            waiting.discard(gpu.slot)
+                            if info.get('error'):
+                                response['errors'].append(f'GPU {gpu.slot}: {info["error"]}')
+                    dead = [p.pid for p in procs if p.poll() is not None]
+                    if dead:
+                        response['errors'].append(f'worker process(es) {dead} exited')
+                        response['rc'] = 1
+                        break
+                    time.sleep(SERVE_POLL_S)
+                if response['errors']:
+                    response['rc'] = response['rc'] or 1
+                print(f'workers finished in {time.time() - t0:.1f}s rc={response["rc"]}')
+    except Exception as e:  # keep serving; the client sees the error
+        response['rc'] = 1
+        response['errors'].append(f'{type(e).__name__}: {e}')
+    response['wall_s'] = time.time() - t0
+    response['report'] = out.getvalue()
+    return response
+
+
+def cmd_serve(cfg: Config) -> int:
+    """Start one resident worker per GPU and serve batch requests until ``STOP`` appears.
+
+    A request is a JSON file ``serve/requests/<id>.json`` with ``input_dir`` (a directory of AF3 job JSONs,
+    like ``fullfold run --input-dir``). The answer is ``serve/responses/<id>.json`` (``rc``, ``errors``,
+    ``wall_s`` and the planner report). ``serve/ready.json`` appears once every worker has loaded its model.
+    Jobs finished earlier (same ``--output-dir``) are skipped like with ``run``.
+    """
+    serve = _serve_dir(cfg)
+    root = cfg.output_dir / '_af3sched'
+    for sub in ('requests', 'responses'):
+        (serve / sub).mkdir(parents=True, exist_ok=True)
+    for stale in [serve / 'STOP', serve / 'ready.json', *serve.glob('ready-gpu*'),
+                  *serve.glob('inbox-gpu*/*.json'), *serve.glob('ack-gpu*/*.json'),
+                  *(serve / 'requests').glob('*.json')]:
+        stale.unlink(missing_ok=True)
+    benches = _gpus_and_benches(cfg)
+    gpus = [g for g, _ in benches]
+    run_cfg = dataclasses.replace(cfg, model_dir=ensure_weights(cfg))
+    write_manifests(run_cfg, [], gpus, [[] for _ in gpus], {})   # empty manifests carry the config to the workers
+    procs: list[subprocess.Popen] = []
+    logs: list = []
+
+    def _stop(*_):
+        write_atomic(serve / 'STOP', 'stop\n')
+
+    previous = {s: signal.signal(s, _stop) for s in _FORWARDED}
+    try:
+        for gpu in gpus:
+            env = worker_environ(
+                run_cfg, gpu.physical_id, pci_bus_id=gpu.pci_bus_id,
+                device_kind=gpu.device_kind, memory_bytes=gpu.memory_bytes)
+            lf = (root / f'gpu{gpu.slot}.log').open('a')
+            logs.append(lf)
+            procs.append(subprocess.Popen(
+                [sys.executable, '-m', 'fullFold.worker',
+                 '--manifest', str(root / f'manifest-gpu{gpu.slot}.json'),
+                 '--output-dir', str(cfg.output_dir), '--model-dir', str(run_cfg.model_dir),
+                 '--slot', str(gpu.slot), '--prefetch', str(cfg.prefetch),
+                 '--serve-dir', str(serve)],
+                env=env, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True))
+        t0 = time.time()
+        while not all((serve / f'ready-gpu{g.slot}').is_file() for g in gpus):
+            if any(p.poll() is not None for p in procs):
+                print('fullFold serve: a worker exited while loading', file=sys.stderr)
+                return 1
+            if (serve / 'STOP').exists():
+                return 0
+            time.sleep(SERVE_POLL_S)
+        write_atomic(serve / 'ready.json', json.dumps({
+            'pid': os.getpid(), 'gpus': [g.slot for g in gpus], 'loaded_s': round(time.time() - t0, 1)}))
+        print(f'fullFold serve: {len(gpus)} workers ready after {time.time() - t0:.1f}s; '
+              f'requests in {serve / "requests"}', flush=True)
+        rc = 0
+        while not (serve / 'STOP').exists():
+            if any(p.poll() is not None for p in procs):
+                print('fullFold serve: a worker exited', file=sys.stderr)
+                rc = 1
+                break
+            if not _client_alive(serve):
+                print('fullFold serve: the client process is gone, stopping', flush=True)
+                break
+            pending = sorted((serve / 'requests').glob('*.json'))
+            if not pending:
+                time.sleep(SERVE_POLL_S)
+                continue
+            for path in pending:
+                request = json.loads(path.read_text())
+                request.setdefault('id', path.stem)
+                path.unlink()
+                response = _serve_batch(run_cfg, request, benches, gpus, procs)
+                write_atomic(serve / 'responses' / f'{request["id"]}.json', json.dumps(response))
+        return rc
+    finally:
+        _stop()
+        deadline = time.time() + 30
+        for p in procs:
+            try:
+                p.wait(timeout=max(0.1, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                p.terminate()
+        for s, h in previous.items():
+            signal.signal(s, h)
+        for lf in logs:
+            lf.close()

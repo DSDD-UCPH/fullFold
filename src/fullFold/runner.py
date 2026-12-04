@@ -200,7 +200,10 @@ def apply_model_features(batch, fold_input, model_name: str, refeaturise, model_
     spec = model_registry.get(canonical_model(model_name))
     if not getattr(spec, 'featurise', None):
         return batch
-    from alphafold3.model import model_features
+    try:
+        from alphafold3.model import model_features
+    except ImportError:     # ColabFold alphafold3 3.1.7 keeps it in alphafold3.model.pipeline
+        from alphafold3.model.pipeline import model_features
     return _call_accepting(
         model_features.apply,
         batch,

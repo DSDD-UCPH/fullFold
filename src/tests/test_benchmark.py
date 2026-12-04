@@ -251,3 +251,12 @@ def test_jax_cache_per_host_and_gpu_name(tmp_path: Path):
         Config(cache_dir=tmp_path, jax_compilation_cache_dir=tmp_path / 'xla'),
         physical_id='0', pci_bus_id='0000:01:00.0', device_kind='A100')
     assert over.parent == tmp_path / 'xla' and over.name == f'{hid}__A100'
+
+
+def test_probe_timings_ignore_report_lines_after_the_json():
+    from fullFold.benchmark import _probe_timings
+    out = "[af3-faster] installed=pairfuse\n[1.0, 2.5, 2.4, 2.6]\n[af3-faster] SERVED trimul fused=12\n"
+    assert _probe_timings(out) == [1.0, 2.5, 2.4, 2.6]
+    import pytest
+    with pytest.raises(RuntimeError):
+        _probe_timings("[af3-faster] installed=none\n")

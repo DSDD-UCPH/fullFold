@@ -60,6 +60,7 @@ class Config:
     cache_dir: Path = Path('~/.cache/fullFold/bench').expanduser()
     jax_compilation_cache_dir: Path | None = None
     xla_mem_fraction: float | None = None
+    xla_mem_fraction_gpu: tuple[str, ...] = ()  # per-GPU overrides 'PHYSICAL_ID=FRACTION'
     xla_preallocate: bool = True
     exact_tokens: bool = False
     template: Path | None = None
@@ -70,6 +71,10 @@ class Config:
     compress_large_output_files: bool = False
     save_terms_of_use: bool = True
     num_recycles: int = 10
+    cycle_critic: bool = False
+    cc_tol: float = 0.01
+    cc_min_passes: int = 3
+    cc_fixed_passes: int = 0
     num_diffusion_samples: int = 5
     flash_attention: str = 'triton'
     json_path: Path | None = None
@@ -192,6 +197,10 @@ def worker_environ(
         cfg.xla_mem_fraction if cfg.xla_mem_fraction is not None
         else mem_fraction(memory_bytes)
     )
+    for entry in cfg.xla_mem_fraction_gpu:
+        gpu_id, _, value = str(entry).partition('=')
+        if gpu_id.strip() == str(gpu_physical_id):
+            frac = float(value)
     env['XLA_CLIENT_MEM_FRACTION'] = str(frac)
     env['XLA_PYTHON_CLIENT_PREALLOCATE'] = 'true' if cfg.xla_preallocate else 'false'
     cache = jax_cache_dir(

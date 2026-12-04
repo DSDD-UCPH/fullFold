@@ -63,10 +63,11 @@ def colabfold_installed() -> bool:
     locations = getattr(spec, 'submodule_search_locations', None) if spec else None
     if not locations:
         return False
-    root = Path(next(iter(locations)))
-    return (
-        (root / 'constants' / 'decoded_ccd.py').is_file()
-        and (root / 'model' / 'model_registry.py').is_file()
+    # An editable scikit-build install lists the build directory (compiled extensions only) before the source tree.
+    return any(
+        (Path(root) / 'constants' / 'decoded_ccd.py').is_file()
+        and (Path(root) / 'model' / 'model_registry.py').is_file()
+        for root in locations
     )
 
 

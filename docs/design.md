@@ -42,8 +42,6 @@ Default planner (`--policy search`, `fullFold/planner.py`, stdlib-only like `sch
 
 On 324 instances of 6-14 jobs the search alone (exact stage off) reached the optimum in 99.4% of cases against 49% for the contiguous-block planner of release 0.1.1, since removed (mean gap 0.003% against 9%); at 20-2,000 jobs it is on average 0.02-0.1% from the best plan found by the earlier prototypes, in 0.8-2.3 s instead of 4-15 s. Gains over contiguous blocks concentrate at roughly 3-100 jobs per GPU and vanish above about 1,000.
 
-The derivation (aggregated DP, dominated-shape argument, exact elimination of the bucket variables, lower bound, the moves of the search) and the numerical comparison are written up in `docs/note/Multi-GPU-Planner-Note.pdf`, in the style of the `multi-gpu-bucket-scheduling` note; `Multi-GPU-Planner-Note.tex` is the LaTeX source.
-
 Each GPU's manifest then appends the other GPUs' jobs **last-job-first** (`share_tails`), but only if the thief would **finish that job sooner** than the original GPU. Thief finish is leftover primary cost plus already-accepted steal, plus `compilation_us` if the bucket is new on that GPU this run, plus the job's inference. Original finish is the prefix cost on the owner through that job. Atomic `O_CREAT|O_EXCL` claims skip work another GPU already took. Stolen groups are marked `shared` and are not part of the predicted makespan.
 
 Integer microseconds throughout. Ties broken by lowest index.
