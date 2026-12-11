@@ -356,3 +356,33 @@ def test_fold_is_parsed_once_per_job(tmp_path: Path, monkeypatch):
         worker._default_feat(_job(tmp_path, n, 1), 0, 128)
     assert len(worker._FOLDS) == worker._FOLDS_KEEP
     worker._FOLDS.clear()
+
+
+def test_no_save_data_json_skips_setup_write_and_parse(tmp_path: Path, monkeypatch):
+    from fullFold import worker
+
+    calls = []
+    monkeypatch.setattr(worker, '_write_input_json', lambda job, cfg: calls.append(job.name))
+    monkeypatch.setattr(worker, 'write_seed_outputs', lambda **kw: None)
+    monkeypatch.setattr(worker, 'write_job_final', lambda **kw: None)
+
+    for save_flag, expected in ((False, []), (True, ['j1'])):
+        calls.clear()
+        sub = tmp_path / f'save_{save_flag}'
+        job_path = sub / 'j1.json'
+        sub.mkdir()
+        job_path.write_text('{}')
+        manifest = {'groups': [{'shape': 8, 'jobs': [{
+            'name': 'j1', 'path': str(job_path), 'sha256': 'abc', 'tokens': 8, 'seeds': [1],
+        }]}]}
+        cfg = Config(output_dir=sub / 'out', prefetch=0, feat_workers=0, save_input_json=save_flag)
+        log_dir = cfg.output_dir / '_af3sched'
+        log_dir.mkdir(parents=True)
+        monkeypatch.setattr(worker, '_default_feat', lambda j, s, sh, cfg=None: _batch(sh))
+        worker._run_manifest(
+            manifest, cfg,
+            infer=lambda j, s, b: ([FakeResult(1.0)], None, None),
+            extract=lambda j, s, b, raw: raw,
+            log_dir=log_dir, log_path=log_dir / 'gpu0.jsonl',
+        )
+        assert calls == expected

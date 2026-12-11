@@ -27,8 +27,11 @@ from __future__ import annotations
 import ast
 import copy
 import functools
+import hashlib
 import inspect
 import os
+import threading
+from collections import OrderedDict
 
 # canonical (Python-version independent) digests of the AF3 v3.0.4 functions the patches depend on
 TARGETS = {
@@ -65,6 +68,11 @@ GROUPS = {
 _STATE = {'msa_extract': False, 'conformer_prefetch': False, 'conf_threads': 0}
 _LUTS = {}
 _TABLE = {}
+_MSA_CACHE_MAX = 8
+_MSA_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_MSA_CACHE: OrderedDict = OrderedDict()
+_MSA_CACHE_BYTES = 0
+_MSA_CACHE_LOCK = threading.Lock()
 
 
 def enabled(environ=os.environ) -> bool:
@@ -114,11 +122,35 @@ def _lut(char_map):
     return hit
 
 
+def _msa_cache_clear() -> None:
+    global _MSA_CACHE_BYTES
+    with _MSA_CACHE_LOCK:
+        _MSA_CACHE.clear()
+        _MSA_CACHE_BYTES = 0
+
+
+def _msa_cache_key(char_map, chain_poly_type, msa_sequences):
+    try:
+        raw = '\x00'.join(msa_sequences).encode('ascii')
+    except (TypeError, UnicodeEncodeError):
+        return None
+    return (chain_poly_type, tuple(sorted(char_map.items())), len(msa_sequences),
+            hashlib.blake2b(raw, digest_size=16).digest())
+
+
 def extract_msa_features_fast(stock, maps, msa_sequences, chain_poly_type):
+    global _MSA_CACHE_BYTES
     import numpy as np
     char_map = maps.get(chain_poly_type)
     if char_map is None or not msa_sequences:
         return stock(msa_sequences, chain_poly_type)
+    key = _msa_cache_key(char_map, chain_poly_type, msa_sequences)
+    if key is not None:
+        with _MSA_CACHE_LOCK:
+            hit = _MSA_CACHE.get(key)
+            if hit is not None:
+                _MSA_CACHE.move_to_end(key)
+                return hit[0].copy(), hit[1].copy()
     lut, lower = _lut(char_map)
     try:
         first = np.frombuffer(msa_sequences[0].encode('ascii'), dtype=np.uint8)
@@ -142,6 +174,17 @@ def extract_msa_features_fast(stock, maps, msa_sequences, chain_poly_type):
         if num_cols:
             del_arr[r, 0] = idx[0]
             del_arr[r, 1:] = idx[1:] - idx[:-1] - 1
+    nbytes = msa_arr.nbytes + del_arr.nbytes
+    if key is not None and nbytes <= _MSA_CACHE_MAX_BYTES:
+        with _MSA_CACHE_LOCK:
+            prev = _MSA_CACHE.pop(key, None)
+            if prev is not None:
+                _MSA_CACHE_BYTES -= prev[2]
+            _MSA_CACHE[key] = (msa_arr.copy(), del_arr.copy(), nbytes)
+            _MSA_CACHE_BYTES += nbytes
+            while len(_MSA_CACHE) > _MSA_CACHE_MAX or _MSA_CACHE_BYTES > _MSA_CACHE_MAX_BYTES:
+                _, evicted = _MSA_CACHE.popitem(last=False)
+                _MSA_CACHE_BYTES -= evicted[2]
     return msa_arr, del_arr
 
 

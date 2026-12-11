@@ -87,12 +87,14 @@ def test_flag_spellings_and_scheduling_flags(monkeypatch, tmp_path: Path):
     _, seen = _run(monkeypatch, _argv(tmp_path))
     cfg = seen['cfg']
     assert (cfg.prefetch, cfg.background_extract, cfg.verbose) == (1, True, False)
+    assert cfg.save_input_json is True
     assert (cfg.bucket_mode, cfg.reference) == ('free', 'standard')
     _, seen = _run(monkeypatch, _argv(
-        tmp_path, '--no-prefetch', '--no-background-extract', '--bucket-mode', 'ladder',
-        '--reference', 'fast', '-v'))
+        tmp_path, '--no-prefetch', '--no-background-extract', '--no-save-data-json',
+        '--bucket-mode', 'ladder', '--reference', 'fast', '-v'))
     cfg = seen['cfg']
     assert (cfg.prefetch, cfg.background_extract, cfg.verbose) == (0, False, True)
+    assert cfg.save_input_json is False
     assert (cfg.bucket_mode, cfg.reference) == ('ladder', 'fast')
     assert _run(monkeypatch, _argv(tmp_path, '--verbose'))[1]['cfg'].verbose is True
 

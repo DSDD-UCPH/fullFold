@@ -143,3 +143,61 @@ def test_template_command_exits_cleanly_on_bad_input(tmp_path: Path):
         main(['template', '--template', str(tpl), '--records', 'r.fa',
               '--output-dir', 'o', '--type', 'peptide'])
     assert exc.value.code == 2
+
+
+def test_generate_externalizes_large_inline_assets_once(tmp_path: Path, monkeypatch):
+    import sys
+    import types
+
+    seen_paths = []
+    fi = types.ModuleType('alphafold3.common.folding_input')
+    fi.Input = type('Input', (), {'from_json': staticmethod(
+        lambda text, path=None: seen_paths.append(path))})
+    for name, mod in (('alphafold3', types.ModuleType('alphafold3')),
+                      ('alphafold3.common', types.ModuleType('alphafold3.common')),
+                      ('alphafold3.common.folding_input', fi)):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    big_msa = '>q\nACDE\n' + '>h\nACDE\n' * 600
+    big_pmsa = '>q\nACDE\n' + '>p\nACDE\n' * 600
+    big_cif = 'data_tpl\n' + '# pad\n' * 800
+    tmpl = {
+        'name': 'receptor', 'modelSeeds': [1], 'dialect': 'alphafold3', 'version': 2,
+        'sequences': [{'protein': {
+            'id': 'A', 'sequence': 'ACDE', 'unpairedMsa': big_msa, 'pairedMsa': big_pmsa,
+            'templates': [{'mmcif': big_cif, 'queryIndices': [0, 1], 'templateIndices': [0, 1]}],
+        }}],
+    }
+    recs = [Record('protein', 'b1', 'AA', '', 1, 1), Record('protein', 'b2', 'GG', '', 1, 2)]
+    out = tmp_path / 'jobs'
+    n, err = generate(tmpl, recs, out, 'receptor')
+    assert n == 2 and not err
+    assert seen_paths == [out / 'receptor__b1.json', out / 'receptor__b2.json']
+    # original dict is not mutated
+    assert tmpl['sequences'][0]['protein']['unpairedMsa'] == big_msa
+    docs = [json.loads(p.read_text()) for p in sorted(out.glob('*.json'))]
+    assert len(docs) == 2
+    p0, p1 = docs[0]['sequences'][0]['protein'], docs[1]['sequences'][0]['protein']
+    assert 'unpairedMsa' not in p0 and 'pairedMsa' not in p0
+    assert p0['unpairedMsaPath'] == p1['unpairedMsaPath']
+    assert p0['pairedMsaPath'] == p1['pairedMsaPath']
+    assert 'mmcif' not in p0['templates'][0]
+    assert p0['templates'][0]['mmcifPath'] == p1['templates'][0]['mmcifPath']
+    assert (out / p0['unpairedMsaPath']).read_text() == big_msa
+    assert (out / p0['pairedMsaPath']).read_text() == big_pmsa
+    assert (out / p0['templates'][0]['mmcifPath']).read_text() == big_cif
+    # dialect v1 stays inline (AF3 v1 has no *Path fields)
+    v1 = {**tmpl, 'version': 1}
+    out_v1 = tmp_path / 'jobs_v1'
+    n, err = generate(v1, recs[:1], out_v1, 'receptor')
+    assert n == 1 and not err and not (out_v1 / '_template_assets').exists()
+    doc_v1 = json.loads((out_v1 / 'receptor__b1.json').read_text())
+    assert doc_v1['sequences'][0]['protein']['unpairedMsa'] == big_msa
+    # if every record fails, newly created assets are cleaned up (while pre-existing ones stay)
+    fi.Input = type('Input', (), {'from_json': staticmethod(
+        lambda text, path=None: (_ for _ in ()).throw(ValueError('bad')))})
+    out_fail = tmp_path / 'jobs_fail'
+    n, err = generate(tmpl, recs[:1], out_fail, 'receptor')
+    assert n == 0 and len(err) == 1 and not (out_fail / '_template_assets').exists()
+    n, err = generate(tmpl, recs[:1], out, 'receptor')
+    assert n == 0 and len(err) == 1 and (out / p0['unpairedMsaPath']).is_file()

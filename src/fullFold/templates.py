@@ -9,7 +9,10 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 
-from fullFold.config import Config, sanitise, write_atomic
+from fullFold.config import Config, sanitise, sha256_bytes, write_atomic
+
+_ASSET_DIR = '_template_assets'
+_ASSET_THRESHOLD = 4096
 
 _POLYMERS = ('protein', 'rna', 'dna')
 _FASTA = {'.fa', '.fasta', '.faa', '.fna', '.fas'}
@@ -212,6 +215,55 @@ def _unique_name(stem: str, rec_id: str, used: set[str]) -> str:
     return name
 
 
+def _externalize_assets(template: dict, out_dir: Path) -> tuple[dict, list[Path]]:
+    """Write large inline MSAs and template mmCIFs once and reference them by path."""
+    dialect = template.get('dialect')
+    if dialect not in (None, 'alphafold3'):
+        return template, []
+    try:
+        version = int(template.get('version') or 0)
+    except (TypeError, ValueError):
+        return template, []
+    if version < 2:
+        return template, []
+
+    created: list[Path] = []
+
+    def stash(text: str, prefix: str, suffix: str) -> str:
+        digest = sha256_bytes(text.encode('utf-8'))[:16]
+        rel = f'{_ASSET_DIR}/{prefix}_{digest}{suffix}'
+        dst = out_dir / rel
+        if not dst.is_file():
+            write_atomic(dst, text)
+            created.append(dst)
+        return rel
+
+    out = deepcopy(template)
+    for seq in out.get('sequences') or []:
+        if not isinstance(seq, dict) or len(seq) != 1:
+            continue
+        kind, body = next(iter(seq.items()))
+        if not isinstance(body, dict):
+            continue
+        if kind in ('protein', 'rna'):
+            msa = body.get('unpairedMsa')
+            if isinstance(msa, str) and len(msa) >= _ASSET_THRESHOLD:
+                body.pop('unpairedMsa')
+                body['unpairedMsaPath'] = stash(msa, 'unpaired', '.a3m')
+        if kind == 'protein':
+            pmsa = body.get('pairedMsa')
+            if isinstance(pmsa, str) and len(pmsa) >= _ASSET_THRESHOLD:
+                body.pop('pairedMsa')
+                body['pairedMsaPath'] = stash(pmsa, 'paired', '.a3m')
+            for tpl in body.get('templates') or []:
+                if isinstance(tpl, dict):
+                    cif = tpl.get('mmcif')
+                    if isinstance(cif, str) and len(cif) >= _ASSET_THRESHOLD:
+                        tpl.pop('mmcif')
+                        tpl['mmcifPath'] = stash(cif, 'template', '.cif')
+    return out, created
+
+
 def generate(template: dict, records: list[Record], out_dir: Path, stem: str) -> tuple[int, list[str]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     used: set[str] = set()
@@ -220,18 +272,30 @@ def generate(template: dict, records: list[Record], out_dir: Path, stem: str) ->
         from alphafold3.common import folding_input
     except ImportError:
         folding_input = None
+    if records and 'modelSeeds' in template:
+        base, created_assets = _externalize_assets(template, out_dir)
+    else:
+        base, created_assets = template, []
     for rec in records:
         try:
-            doc = add_entity(template, rec)
+            doc = add_entity(base, rec)
             name = _unique_name(stem, rec.id_hint, used)
             doc['name'] = name
             text = json.dumps(doc, indent=2) + '\n'
+            out_path = out_dir / f'{name}.json'
             if folding_input is not None:
-                folding_input.Input.from_json(text)
-            write_atomic(out_dir / f'{name}.json', text)
+                folding_input.Input.from_json(text, out_path)
+            write_atomic(out_path, text)
             ok += 1
         except Exception as e:
             errors.append(f'line {rec.line} {rec.id_hint}: {e}')
+    if ok == 0 and created_assets:
+        for path in created_assets:
+            path.unlink(missing_ok=True)
+        try:
+            (out_dir / _ASSET_DIR).rmdir()
+        except OSError:
+            pass
     return ok, errors
 
 

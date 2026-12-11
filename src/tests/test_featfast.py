@@ -21,6 +21,52 @@ def test_disabled_by_environment(monkeypatch):
     assert featfast.install() == []
 
 
+def test_msa_extract_cache_hits_are_isolated_and_bounded(monkeypatch):
+    np = pytest.importorskip('numpy')
+    char_map = {ch: i for i, ch in enumerate('ACDE-')}
+    maps = {'protein': char_map}
+    stock_calls = []
+
+    def stock(rows, poly):
+        stock_calls.append(rows)
+        raise ValueError('bad msa')
+
+    featfast._msa_cache_clear()
+    rows = ['ACaDE', 'A-DEc']
+    m1, d1 = featfast.extract_msa_features_fast(stock, maps, rows, 'protein')
+    assert len(featfast._MSA_CACHE) == 1
+    # mutating a miss result must not corrupt the cached arrays
+    m1_ref, d1_ref = m1.copy(), d1.copy()
+    m1[:] = -1
+    d1[:] = -1
+    m2, d2 = featfast.extract_msa_features_fast(stock, maps, rows, 'protein')
+    assert np.array_equal(m2, m1_ref) and np.array_equal(d2, d1_ref)
+    # mutating a hit result must not corrupt subsequent hits
+    m2[:] = -2
+    m3, d3 = featfast.extract_msa_features_fast(stock, maps, rows, 'protein')
+    assert np.array_equal(m3, m1_ref) and np.array_equal(d3, d1_ref)
+    # adversarial NUL in a row cannot collide with cached entries and delegates to stock
+    with pytest.raises(ValueError, match='bad msa'):
+        featfast.extract_msa_features_fast(stock, maps, ['ACa\x00DE', 'A-DEc'], 'protein')
+    assert len(stock_calls) == 1
+    # LRU cache stays bounded at _MSA_CACHE_MAX
+    for i in range(featfast._MSA_CACHE_MAX + 3):
+        featfast.extract_msa_features_fast(stock, maps, ['ACDE', 'A' + 'a' * i + 'CDE'], 'protein')
+    assert len(featfast._MSA_CACHE) == featfast._MSA_CACHE_MAX
+    # byte budget caps total cached memory and skips oversized entries
+    featfast._msa_cache_clear()
+    entry_bytes = m1_ref.nbytes + d1_ref.nbytes
+    monkeypatch.setattr(featfast, '_MSA_CACHE_MAX_BYTES', entry_bytes * 2)
+    for i in range(4):
+        featfast.extract_msa_features_fast(stock, maps, ['ACDE', 'A' + 'a' * i + 'CDE'], 'protein')
+    assert len(featfast._MSA_CACHE) == 2 and featfast._MSA_CACHE_BYTES == entry_bytes * 2
+    monkeypatch.setattr(featfast, '_MSA_CACHE_MAX_BYTES', entry_bytes - 1)
+    featfast._msa_cache_clear()
+    featfast.extract_msa_features_fast(stock, maps, rows, 'protein')
+    assert len(featfast._MSA_CACHE) == 0 and featfast._MSA_CACHE_BYTES == 0
+    featfast._msa_cache_clear()
+
+
 
 @pytest.fixture
 def af3():

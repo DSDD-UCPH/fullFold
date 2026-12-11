@@ -719,7 +719,7 @@ def _run_manifest(manifest: dict, cfg: Config, infer, extract, log_dir: Path, lo
         with log_path.open('a') as fp:
             run_jobs(chunks, cfg, infer_fn=infer, extract_fn=extract,
                      featurise_fn=pool.featurise if pool else None,
-                     log_fp=fp, setup_fn=setup)
+                     log_fp=fp, setup_fn=setup if cfg.save_input_json else None)
     finally:
         if own_pool and pool is not None:
             print(f'fullFold: {pool.summary()}', flush=True)

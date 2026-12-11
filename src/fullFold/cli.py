@@ -64,6 +64,9 @@ def _add_sched(p: argparse.ArgumentParser, *, colabfold: bool) -> None:
                    action=AbslBool, default=False)
     p.add_argument('--compress-large-output-files', '--compress_large_output_files',
                    action=AbslBool, default=False)
+    p.add_argument('--no-save-data-json', dest='save_input_json', action='store_false',
+                   help='Skip writing <job>_data.json into each output dir '
+                        '(avoids re-inlining shared MSAs and parsing inputs in the GPU worker)')
     p.add_argument('--num-recycles', '--num_recycles', type=int, default=10)
     p.add_argument('--cycle-critic', '--cycle_critic', action=AbslBool, default=False,
                    help='Stop recycling early once the distogram stops changing '
