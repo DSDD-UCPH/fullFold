@@ -70,6 +70,7 @@ class Config:
     save_distogram: bool = False
     compress_large_output_files: bool = False
     save_terms_of_use: bool = True
+    save_input_json: bool = True
     num_recycles: int = 10
     cycle_critic: bool = False
     cc_tol: float = 0.01

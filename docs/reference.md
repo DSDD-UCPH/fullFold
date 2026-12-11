@@ -26,7 +26,7 @@ Jobs that are already done in `--output-dir` are skipped, as with `run`. Create 
 
 SMILES are always ligands. Kind comes from the file extension (`.smi` / `.smiles`), a CSV `smiles` column, or `--type` (`protein`, `rna` or `dna`; a CSV `type` column takes the same values, and anything else is an error). The same string `CCCC` is a ligand from `.smi` and a protein from FASTA. `--type ligand` on a FASTA is refused.
 
-Added proteins get `"unpairedMsa": ""`, `"pairedMsa": ""`, `"templates": []` (MSA-free). That is how a de novo or peptide screen skips the AlphaFold 3 data pipeline. Existing template chains are not touched. `modelSeeds` is copied verbatim and never synthesised.
+Added proteins get `"unpairedMsa": ""`, `"pairedMsa": ""`, `"templates": []` (MSA-free). That is how a de novo or peptide screen skips the AlphaFold 3 data pipeline. Existing template chains are not touched, except that in AlphaFold 3 dialect `version >= 2` any inline `unpairedMsa`, `pairedMsa`, or template `mmcif` of at least 4 KiB is written once under `<output-dir>/_template_assets/` (content-hashed) and referenced via `unpairedMsaPath` / `pairedMsaPath` / `mmcifPath` so large receptor MSAs are not duplicated into every job file. `modelSeeds` is copied verbatim and never synthesised.
 
 ## GPU scheduling
 
@@ -121,6 +121,7 @@ All tunables live in `config.py` (`Config`). Defaults:
 | `save_distogram` | `False` | Write per-seed distograms |
 | `compress_large_output_files` | `False` | Passed to `post_processing.write_output` |
 | `save_terms_of_use` | `True` | Include AF3 output terms of use |
+| `save_input_json` | `True` | Write `<job>_data.json` into each output dir (`--no-save-data-json` skips it to avoid re-inlining shared MSAs and parsing inputs in the GPU worker) |
 | `num_recycles` | `10` | Model recycle count |
 | `cycle_critic` | `False` | Stop recycling early once the distogram stops changing (`--cycle-critic`) |
 | `cc_tol` | `0.01` | Cycle critic: largest mean change in expected distance (A) that counts as converged |
